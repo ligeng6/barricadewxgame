@@ -1,5 +1,7 @@
 export const SIZE = 9;
 
+export const rules = { noCross: true };
+
 export const PLAYER_RED = 0;
 export const PLAYER_GREEN = 1;
 
@@ -98,7 +100,9 @@ export function hasPath(state, player) {
 export function wallPlacementError(state, orientation, r, c) {
   if (!inBounds(r, c) || r > SIZE - 2 || c > SIZE - 2) return 'outOfBounds';
   const walls = orientation === 'h' ? state.hWalls : state.vWalls;
+  const cross = orientation === 'h' ? state.vWalls : state.hWalls;
   if (walls.has(key(r, c))) return 'overlap';
+  if (rules.noCross && cross.has(key(r, c))) return 'cross';
   if (orientation === 'h') {
     if (walls.has(key(r, c - 1)) || walls.has(key(r, c + 1))) return 'overlap';
   } else if (walls.has(key(r - 1, c)) || walls.has(key(r + 1, c))) {

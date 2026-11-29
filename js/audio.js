@@ -1,10 +1,13 @@
 const STORE_KEY = 'barricade_settings';
 
+import { rules as boardRules } from './board';
+
 const DEFAULTS = {
   sfx: true,
   sfxVol: 0.8,
   vibrate: true,
   hints: true,
+  noCross: true,
 };
 
 class AudioMgr {
@@ -19,6 +22,7 @@ class AudioMgr {
     } catch (e) {
       // ignore
     }
+    boardRules.noCross = this.settings.noCross !== false;
   }
 
   save() {
@@ -33,11 +37,13 @@ class AudioMgr {
 
   reset() {
     this.settings = { ...DEFAULTS };
+    boardRules.noCross = this.settings.noCross;
     this.save();
   }
 
   set(patch) {
     Object.assign(this.settings, patch);
+    boardRules.noCross = this.settings.noCross !== false;
     this.save();
   }
 

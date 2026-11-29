@@ -30,8 +30,9 @@ export default class SettingsScene {
     };
     this.toggles = {
       sfx: { label: '音效', y: 300 },
-      vibrate: { label: '振动反馈', y: 520 },
-      hints: { label: '落子提示', y: 660 },
+      vibrate: { label: '振动反馈', y: 500 },
+      hints: { label: '落子提示', y: 620 },
+      noCross: { label: '禁止十字交叉', y: 740 },
     };
     this.buttons = [
       { id: 'back', x: 147, y: 850, w: 456, h: 96, label: '返回主页' },

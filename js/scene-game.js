@@ -377,6 +377,10 @@ export default class GameScene {
           this.showToast('此处已有墙');
           return;
         }
+        if (err === 'cross') {
+          this.showToast('墙不能十字交叉');
+          return;
+        }
         if (err === 'noPath') {
           this.showToast('放墙后须保证双方都能到达对面');
           return;
