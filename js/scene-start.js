@@ -1,5 +1,12 @@
+import profile from './profile';
+import audio from './audio';
+import SettingsScene from './scene-settings';
+
 const W = 750;
 const H = 1334;
+
+const AUTH_CHIP = { x: 480, y: 52, w: 210, h: 60 };
+const GEAR = { x: 58, y: 52, w: 62, h: 60 };
 
 const COLORS = {
   bgTop: '#2E1D12',
@@ -44,6 +51,10 @@ export default class StartScene {
   constructor(main) {
     this.main = main;
     this.rulesOpen = false;
+    this.modeOpen = false;
+    this.avatarImg = null;
+    this.avatarLoading = false;
+    this.toast = null;
     this.buttons = [
       { id: 'start', x: 147, y: 895, w: 456, h: 96, label: '本地对战' },
       { id: 'online', x: 147, y: 1015, w: 456, h: 96, label: '联机对战' },
@@ -51,18 +62,54 @@ export default class StartScene {
     ];
   }
 
+  dispose() {
+    profile.cancelAuth();
+  }
+
   onTouch(x, y) {
+    if (this.modeOpen) {
+      const local = { x: 147, y: 545, w: 456, h: 96 };
+      const ai = { x: 147, y: 665, w: 456, h: 96 };
+      const inPanel = x >= 75 && x <= 675 && y >= 380 && y <= 860;
+      if (this.hit(local, x, y)) {
+        audio.play('click');
+        this.modeOpen = false;
+        if (this.main.onStart) this.main.onStart();
+      } else if (this.hit(ai, x, y)) {
+        audio.play('click');
+        this.modeOpen = false;
+        if (this.main.onStartAi) this.main.onStartAi();
+      } else if (!inPanel) {
+        this.modeOpen = false;
+      }
+      return;
+    }
     if (this.rulesOpen) {
       this.rulesOpen = false;
       return;
     }
+    if (x >= AUTH_CHIP.x && x <= AUTH_CHIP.x + AUTH_CHIP.w
+      && y >= AUTH_CHIP.y && y <= AUTH_CHIP.y + AUTH_CHIP.h) {
+      this.main.requestAuth(AUTH_CHIP, (ok, err) => {
+        this.avatarImg = null;
+        this.avatarLoading = false;
+        if (!ok) this.showToast(err || '授权未完成，请再试一次');
+      });
+      return;
+    }
+    if (x >= GEAR.x && x <= GEAR.x + GEAR.w && y >= GEAR.y && y <= GEAR.y + GEAR.h) {
+      audio.play('click');
+      this.main.setScene(new SettingsScene(this.main));
+      return;
+    }
     for (const btn of this.buttons) {
       if (x >= btn.x && x <= btn.x + btn.w && y >= btn.y && y <= btn.y + btn.h) {
-      if (btn.id === 'rules') {
-        this.rulesOpen = true;
-      } else if (btn.id === 'start' && this.main.onStart) {
-        this.main.onStart();
-      } else if (btn.id === 'online' && this.main.onOnline) {
+        audio.play('click');
+        if (btn.id === 'rules') {
+          this.rulesOpen = true;
+        } else if (btn.id === 'start') {
+          this.modeOpen = true;
+        } else if (btn.id === 'online' && this.main.onOnline) {
         this.main.onOnline();
       }
         return;
@@ -70,13 +117,163 @@ export default class StartScene {
     }
   }
 
+  showToast(text) {
+    this.toast = { text, until: Date.now() + 1800 };
+  }
+
+  hit(btn, x, y) {
+    return x >= btn.x && x <= btn.x + btn.w && y >= btn.y && y <= btn.y + btn.h;
+  }
+
   draw(ctx) {
     this.drawBackground(ctx);
+    this.drawAuthChip(ctx);
+    this.drawGear(ctx);
     this.drawTitle(ctx);
     this.drawMiniBoard(ctx);
     this.drawButtons(ctx);
     this.drawFooter(ctx);
+    if (this.modeOpen) this.drawModeDialog(ctx);
     if (this.rulesOpen) this.drawRules(ctx);
+    if (this.toast && Date.now() < this.toast.until) this.drawToast(ctx);
+  }
+
+  drawModeDialog(ctx) {
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.72)';
+    ctx.fillRect(0, 0, W, H);
+
+    const px = 75;
+    const py = 380;
+    const pw = 600;
+    const ph = 480;
+    ctx.fillStyle = COLORS.panel;
+    this.roundRect(ctx, px, py, pw, ph, 20);
+    ctx.fill();
+    ctx.strokeStyle = COLORS.gold;
+    ctx.lineWidth = 2;
+    this.roundRect(ctx, px, py, pw, ph, 20);
+    ctx.stroke();
+
+    ctx.textAlign = 'center';
+    ctx.fillStyle = COLORS.gold;
+    ctx.font = 'bold 44px sans-serif';
+    ctx.fillText('选择对战模式', W / 2, py + 90);
+
+    const items = [
+      { label: '本地双人', sub: '同一台设备轮流操作', y: 545, primary: true },
+      { label: '人机对战', sub: '挑战电脑玩家', y: 665, primary: false },
+    ];
+    for (const it of items) {
+      const btn = { x: 147, y: it.y, w: 456, h: 96 };
+      if (it.primary) {
+        const grad = ctx.createLinearGradient(0, btn.y, 0, btn.y + btn.h);
+        grad.addColorStop(0, COLORS.gold);
+        grad.addColorStop(1, COLORS.goldDark);
+        ctx.fillStyle = grad;
+      } else {
+        ctx.fillStyle = 'rgba(243, 229, 195, 0.08)';
+      }
+      this.roundRect(ctx, btn.x, btn.y, btn.w, btn.h, 48);
+      ctx.fill();
+      if (!it.primary) {
+        ctx.strokeStyle = COLORS.gold;
+        ctx.lineWidth = 2;
+        this.roundRect(ctx, btn.x, btn.y, btn.w, btn.h, 48);
+        ctx.stroke();
+      }
+      ctx.fillStyle = it.primary ? COLORS.btnText : COLORS.gold;
+      ctx.font = 'bold 36px sans-serif';
+      ctx.fillText(it.label, W / 2, btn.y + 40);
+      if (!it.primary) {
+        ctx.fillStyle = 'rgba(243, 229, 195, 0.55)';
+        ctx.font = '20px sans-serif';
+        ctx.fillText(it.sub, W / 2, btn.y + 72);
+      }
+    }
+
+    ctx.fillStyle = 'rgba(243, 229, 195, 0.55)';
+    ctx.font = '20px sans-serif';
+    ctx.fillText('本地双人：红方先行，双方轮流操作', W / 2, py + ph - 36);
+    ctx.textAlign = 'left';
+  }
+
+  drawToast(ctx) {
+    const text = this.toast.text;
+    ctx.font = '26px sans-serif';
+    const w = 100 + ctx.measureText(text).width;
+    const x = (W - w) / 2;
+    const y = 530;
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.82)';
+    this.roundRect(ctx, x, y, w, 64, 32);
+    ctx.fill();
+    ctx.fillStyle = '#FFD7C2';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(text, W / 2, y + 33);
+    ctx.textBaseline = 'alphabetic';
+    ctx.textAlign = 'left';
+  }
+
+  drawGear(ctx) {
+    const cx = GEAR.x + GEAR.w / 2;
+    const cy = GEAR.y + GEAR.h / 2;
+    ctx.strokeStyle = rgba(COLORS.gold, 0.8);
+    ctx.lineWidth = 5;
+    ctx.beginPath();
+    ctx.arc(cx, cy, 15, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(cx, cy, 5, 0, Math.PI * 2);
+    ctx.stroke();
+    for (let i = 0; i < 8; i += 1) {
+      const a = (i / 8) * Math.PI * 2;
+      ctx.beginPath();
+      ctx.moveTo(cx + Math.cos(a) * 17, cy + Math.sin(a) * 17);
+      ctx.lineTo(cx + Math.cos(a) * 23, cy + Math.sin(a) * 23);
+      ctx.stroke();
+    }
+    ctx.lineWidth = 1;
+  }
+
+  drawAuthChip(ctx) {
+    const me = profile.get();
+    const r = AUTH_CHIP;
+    if (me && !this.avatarImg && !this.avatarLoading && me.avatarUrl) {
+      this.avatarLoading = true;
+      profile.loadAvatar(me.avatarUrl, (img) => {
+        this.avatarImg = img;
+        this.avatarLoading = false;
+      });
+    }
+    ctx.fillStyle = me ? 'rgba(243, 229, 195, 0.08)' : 'rgba(242, 193, 78, 0.14)';
+    this.roundRect(ctx, r.x, r.y, r.w, r.h, r.h / 2);
+    ctx.fill();
+    ctx.strokeStyle = me ? 'rgba(243, 229, 195, 0.35)' : COLORS.gold;
+    ctx.lineWidth = 1.5;
+    this.roundRect(ctx, r.x, r.y, r.w, r.h, r.h / 2);
+    ctx.stroke();
+
+    const cx = r.x + 34;
+    const cy = r.y + r.h / 2;
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(cx, cy, 22, 0, Math.PI * 2);
+    ctx.clip();
+    if (me && this.avatarImg) {
+      ctx.drawImage(this.avatarImg, cx - 22, cy - 22, 44, 44);
+    } else {
+      ctx.fillStyle = me ? COLORS.green : 'rgba(243, 229, 195, 0.25)';
+      ctx.fillRect(cx - 22, cy - 22, 44, 44);
+    }
+    ctx.restore();
+
+    ctx.fillStyle = me ? COLORS.cream : COLORS.gold;
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.font = 'bold 24px sans-serif';
+    const label = me ? me.nickName.slice(0, 6) : '微信登录';
+    ctx.fillText(label, r.x + 66, cy + 1);
+    ctx.textBaseline = 'alphabetic';
   }
 
   drawBackground(ctx) {
@@ -100,11 +297,11 @@ export default class StartScene {
 
     ctx.fillStyle = COLORS.gold;
     ctx.font = 'bold 120px sans-serif';
-    ctx.fillText('路 障', W / 2, 210);
+    ctx.fillText('挡路棋', W / 2, 210);
 
     ctx.fillStyle = COLORS.cream;
     ctx.font = '32px sans-serif';
-    ctx.fillText('B A R R I C A D E', W / 2, 272);
+    ctx.fillText('B L O C K   T H E   W A Y', W / 2, 272);
 
     ctx.strokeStyle = COLORS.gold;
     ctx.lineWidth = 2;

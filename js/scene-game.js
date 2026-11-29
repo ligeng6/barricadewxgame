@@ -1,4 +1,7 @@
 import StartScene from './scene-start';
+import profile from './profile';
+import audio from './audio';
+import { chooseAction } from './ai';
 import {
   createState, legalMoves, applyMove, applyWall, wallPlacementError,
   GOAL_ROW, WALLS_PER_PLAYER,
@@ -35,6 +38,17 @@ const COLORS = {
   panel: 'rgba(43, 27, 18, 0.96)',
 };
 
+function distToSegment(px, py, x1, y1, x2, y2) {
+  const dx = x2 - x1;
+  const dy = y2 - y1;
+  const len2 = dx * dx + dy * dy;
+  let t = len2 > 0 ? ((px - x1) * dx + (py - y1) * dy) / len2 : 0;
+  t = Math.max(0, Math.min(1, t));
+  const qx = x1 + t * dx;
+  const qy = y1 + t * dy;
+  return Math.sqrt((px - qx) * (px - qx) + (py - qy) * (py - qy));
+}
+
 function rgba(hex, alpha) {
   const r = parseInt(hex.slice(1, 3), 16);
   const g = parseInt(hex.slice(3, 5), 16);
@@ -47,8 +61,14 @@ export default class GameScene {
     this.main = main;
     this.net = main.net;
     this.online = !!(opts && opts.online);
+    this.vsAi = !!(opts && opts.vsAi);
+    this.aiPos = this.vsAi && typeof opts.aiPos === 'number' ? opts.aiPos : 1;
+    this.aiDueAt = null;
+    this.initOpts = opts || null;
     this.myPos = this.online && typeof opts.myPos === 'number' ? opts.myPos : -1;
     this.names = (opts && opts.names) || ['红方', '绿方'];
+    this.avatarUrls = (opts && opts.avatars) || ['', ''];
+    this.avatarImgs = [null, null];
     this.state = createState();
     this.mode = 'move';
     this.preview = null;
@@ -71,6 +91,13 @@ export default class GameScene {
       this.offMsg = this.net.on('msg', (m) => this.onNetMsg(m));
       this.offRoom = this.net.on('room', (info) => this.onRoomInfo(info));
       this.offDisc = this.net.on('disconnect', () => this.onDisconnect());
+      for (let p = 0; p < 2; p += 1) {
+        if (this.avatarUrls[p]) {
+          profile.loadAvatar(this.avatarUrls[p], (img) => {
+            this.avatarImgs[p] = img;
+          });
+        }
+      }
     }
   }
 
@@ -82,6 +109,7 @@ export default class GameScene {
   }
 
   goHome() {
+    audio.play('click');
     if (this.online && !this.leaving) {
       this.leaving = true;
       this.net.leaveRoom();
@@ -90,7 +118,29 @@ export default class GameScene {
   }
 
   myTurn() {
+    if (this.vsAi) return this.state.turn !== this.aiPos;
     return !this.online || this.state.turn === this.myPos;
+  }
+
+  maybeAiTurn() {
+    if (!this.vsAi || this.state.winner !== -1) return;
+    if (this.state.turn !== this.aiPos) return;
+    if (!this.aiDueAt) {
+      this.aiDueAt = Date.now() + 550;
+      return;
+    }
+    if (Date.now() < this.aiDueAt) return;
+    this.aiDueAt = null;
+    const action = chooseAction(this.state, this.aiPos);
+    if (!action) return;
+    if (action.type === 'move') {
+      if (applyMove(this.state, this.aiPos, { r: action.r, c: action.c })) {
+        audio.play('move');
+        this.afterAction();
+      }
+    } else if (applyWall(this.state, this.aiPos, action.o, action.r, action.c)) {
+      audio.play('wall');
+    }
   }
 
   serialize() {
@@ -132,10 +182,17 @@ export default class GameScene {
   onNetMsg(m) {
     const s = this.state;
     if (m.t === 'move') {
-      if (applyMove(s, m.p, { r: m.r, c: m.c })) return;
+      if (applyMove(s, m.p, { r: m.r, c: m.c })) {
+        audio.play('move');
+        this.afterAction();
+        return;
+      }
       this.net.send({ t: 'reqsync' });
     } else if (m.t === 'wall') {
-      if (applyWall(s, m.p, m.o, m.r, m.c)) return;
+      if (applyWall(s, m.p, m.o, m.r, m.c)) {
+        audio.play('wall');
+        return;
+      }
       this.net.send({ t: 'reqsync' });
     } else if (m.t === 'again') {
       if (s.winner === -1) return;
@@ -148,14 +205,27 @@ export default class GameScene {
     } else if (m.t === 'resign') {
       if (s.winner === -1) {
         s.winner = 1 - m.p;
+        audio.play('win');
         this.showToast('对方已认输');
       }
     } else if (m.t === 'bye') {
       this.handleOpponentLeft();
+    } else if (m.t === 'reqstart') {
+      this.net.send({ t: 'start' });
     } else if (m.t === 'reqsync') {
       this.net.send({ t: 'sync', s: this.serialize() });
     } else if (m.t === 'sync') {
       this.restoreState(m.s);
+    }
+  }
+
+  afterAction() {
+    if (this.state.winner !== -1) {
+      let won = true;
+      if (this.vsAi) won = this.state.winner !== this.aiPos;
+      else if (this.online) won = this.state.winner === this.myPos;
+      audio.play(won ? 'win' : 'lose');
+      audio.vibrate();
     }
   }
 
@@ -202,22 +272,24 @@ export default class GameScene {
   nearestWallSlot(px, py) {
     let best = null;
     let bestD = Infinity;
+    let bestMid = Infinity;
+    const consider = (orientation, r, c, x1, y1, x2, y2) => {
+      const d = distToSegment(px, py, x1, y1, x2, y2);
+      const mx = (x1 + x2) / 2;
+      const my = (y1 + y2) / 2;
+      const mid = Math.sqrt((px - mx) * (px - mx) + (py - my) * (py - my));
+      if (d < bestD - 0.5 || (Math.abs(d - bestD) <= 0.5 && mid < bestMid)) {
+        bestD = d;
+        bestMid = mid;
+        best = { orientation, r, c };
+      }
+    };
     for (let r = 0; r < 8; r += 1) {
       for (let c = 0; c < 8; c += 1) {
-        const hx = this.cellX(c) + (2 * CELL + GAP) / 2;
         const hy = this.cellY(r) + CELL + GAP / 2;
-        const hd = (px - hx) * (px - hx) + (py - hy) * (py - hy);
-        if (hd < bestD) {
-          bestD = hd;
-          best = { orientation: 'h', r, c };
-        }
+        consider('h', r, c, this.cellX(c), hy, this.cellX(c) + 2 * CELL + GAP, hy);
         const vx = this.cellX(c) + CELL + GAP / 2;
-        const vy = this.cellY(r) + (2 * CELL + GAP) / 2;
-        const vd = (px - vx) * (px - vx) + (py - vy) * (py - vy);
-        if (vd < bestD) {
-          bestD = vd;
-          best = { orientation: 'v', r, c };
-        }
+        consider('v', r, c, vx, this.cellY(r), vx, this.cellY(r) + 2 * CELL + GAP);
       }
     }
     return best;
@@ -233,6 +305,7 @@ export default class GameScene {
       const restart = this.buttons.find((b) => b.id === 'restart');
       const home = this.buttons.find((b) => b.id === 'home');
       if (this.hit(restart, x, y)) {
+        audio.play('click');
         if (this.online) {
           this.againMe = true;
           if (this.againOp) {
@@ -242,7 +315,7 @@ export default class GameScene {
             this.showToast('已发送再战请求，等待对方…');
           }
         } else {
-          this.main.setScene(new GameScene(this.main));
+          this.main.setScene(new GameScene(this.main, this.initOpts));
         }
       } else if (this.hit(home, x, y)) {
         this.goHome();
@@ -260,6 +333,7 @@ export default class GameScene {
     if (this.online && this.hit(resign, x, y)) {
       state.winner = 1 - this.myPos;
       this.net.send({ t: 'resign' });
+      audio.play('lose');
       this.showToast('你已认输');
       return;
     }
@@ -272,11 +346,13 @@ export default class GameScene {
     const modeMove = this.buttons.find((b) => b.id === 'modeMove');
     const modeWall = this.buttons.find((b) => b.id === 'modeWall');
     if (this.hit(modeMove, x, y)) {
+      audio.play('click');
       this.mode = 'move';
       this.preview = null;
       return;
     }
     if (this.hit(modeWall, x, y)) {
+      audio.play('click');
       this.mode = 'wall';
       this.preview = null;
       return;
@@ -286,10 +362,12 @@ export default class GameScene {
       const confirm = this.buttons.find((b) => b.id === 'confirm');
       const cancel = this.buttons.find((b) => b.id === 'cancel');
       if (this.hit(cancel, x, y)) {
+        audio.play('click');
         this.preview = null;
         return;
       }
       if (this.hit(confirm, x, y)) {
+        audio.play('click');
         if (!this.preview) {
           this.showToast('请先点棋盘空隙选择放墙位置');
           return;
@@ -312,6 +390,8 @@ export default class GameScene {
           return;
         }
         applyWall(state, state.turn, this.preview.orientation, this.preview.r, this.preview.c);
+        audio.play('wall');
+        audio.vibrate();
         if (this.online) {
           this.net.send({
             t: 'wall',
@@ -336,13 +416,16 @@ export default class GameScene {
       const cy = this.cellY(m.r) + CELL / 2;
       if ((x - cx) * (x - cx) + (y - cy) * (y - cy) <= (CELL / 2) * (CELL / 2)) {
         applyMove(state, state.turn, m);
+        audio.play('move');
         if (this.online) this.net.send({ t: 'move', r: m.r, c: m.c });
+        this.afterAction();
         return;
       }
     }
   }
 
   draw(ctx) {
+    this.maybeAiTurn();
     this.drawBackground(ctx);
     this.drawBoard(ctx);
     this.drawPlayers(ctx);
@@ -405,7 +488,7 @@ export default class GameScene {
       }
     }
 
-    if (this.mode === 'move' && state.winner === -1 && this.myTurn()) {
+    if (this.mode === 'move' && state.winner === -1 && this.myTurn() && audio.settings.hints) {
       const moves = legalMoves(state, state.turn);
       ctx.fillStyle = rgba(COLORS.gold, 0.22);
       for (const m of moves) {
@@ -497,10 +580,18 @@ export default class GameScene {
         this.roundRect(ctx, 90, y, 570, 86, 16);
         ctx.stroke();
       }
-      ctx.fillStyle = info.color;
+      const avatar = this.avatarImgs[p];
+      ctx.save();
       ctx.beginPath();
       ctx.arc(142, y + 43, 18, 0, Math.PI * 2);
-      ctx.fill();
+      ctx.clip();
+      if (avatar) {
+        ctx.drawImage(avatar, 124, y + 25, 36, 36);
+      } else {
+        ctx.fillStyle = info.color;
+        ctx.fillRect(124, y + 25, 36, 36);
+      }
+      ctx.restore();
       ctx.fillStyle = COLORS.cream;
       ctx.textAlign = 'left';
       ctx.font = 'bold 30px sans-serif';
@@ -527,6 +618,8 @@ export default class GameScene {
       ctx.font = 'bold 34px sans-serif';
       if (this.online) {
         ctx.fillText(this.myTurn() ? '轮到你了' : '等待对方…', W / 2, 232);
+      } else if (this.vsAi) {
+        ctx.fillText(this.myTurn() ? '轮到你了' : '电脑思考中…', W / 2, 232);
       } else {
         ctx.fillText(`${info.name}行动`, W / 2, 232);
       }
@@ -615,8 +708,8 @@ export default class GameScene {
     ctx.textAlign = 'center';
     ctx.fillStyle = 'rgba(243, 229, 195, 0.55)';
     ctx.font = '24px sans-serif';
-    if (this.online && !this.myTurn()) {
-      ctx.fillText('等待对方行动…', W / 2, 1215);
+    if ((this.online || this.vsAi) && !this.myTurn()) {
+      ctx.fillText(this.vsAi ? '电脑思考中…' : '等待对方行动…', W / 2, 1215);
     } else if (this.mode === 'wall') {
       ctx.fillText(this.preview ? '确认放置，或点其它空隙换位置' : '点棋盘空隙预览放墙位置', W / 2, 1215);
     } else {

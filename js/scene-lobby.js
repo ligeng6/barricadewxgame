@@ -1,5 +1,7 @@
 import GameScene from './scene-game';
 import StartScene from './scene-start';
+import profile from './profile';
+import audio from './audio';
 
 const W = 750;
 const H = 1334;
@@ -8,6 +10,8 @@ const SC_W = 560;
 const SC_H = 620;
 const SC_X = 95;
 const SC_Y = 350;
+
+const AUTH_BTN = { x: 175, y: 668, w: 400, h: 88 };
 
 const COLORS = {
   bgTop: '#2E1D12',
@@ -39,7 +43,10 @@ export default class LobbyScene {
     this.overlay = false;
     this.members = [];
     this.names = ['红方', '绿方'];
+    this.avatarUrls = ['', ''];
+    this.avatarImgs = [null, null];
     this.reconnecting = false;
+    this.joinAccessInfo = joinAccessInfo || null;
 
     const ratio = main.pixelRatio || 1;
     this.sharedCanvas = null;
@@ -59,9 +66,17 @@ export default class LobbyScene {
     this.offKicked = this.net.on('kicked', () => this.fail('你已被移出房间'));
     this.offLogout = this.net.on('logout', () => this.fail('登录已失效，请重启小游戏'));
 
-    if (joinAccessInfo) {
+    if (profile.hasProfile()) {
+      this.beginRoom();
+    } else {
+      this.phase = 'auth';
+    }
+  }
+
+  beginRoom() {
+    if (this.joinAccessInfo) {
       this.phase = 'joining';
-      this.net.joinRoom(joinAccessInfo, (ok, err) => {
+      this.net.joinRoom(this.joinAccessInfo, (ok, err) => {
         if (!ok) this.fail(err || '加入房间失败');
       });
     } else {
@@ -77,6 +92,7 @@ export default class LobbyScene {
   }
 
   dispose() {
+    profile.cancelAuth();
     this.net.off('room', this.offRoom);
     this.net.off('msg', this.offMsg);
     this.net.off('disconnect', this.offDisc);
@@ -114,6 +130,10 @@ export default class LobbyScene {
       } else {
         this.names[m.posNum] = label;
       }
+      if (m.headimg) {
+        this.avatarUrls[m.posNum] = m.headimg;
+        this.loadSlotAvatar(m.posNum);
+      }
     }
     const full = this.members.length >= 2;
     if (this.net.isHost) {
@@ -136,9 +156,19 @@ export default class LobbyScene {
     return null;
   }
 
+  loadSlotAvatar(posNum) {
+    const url = this.avatarUrls[posNum];
+    if (!url || this.avatarImgs[posNum]) return;
+    profile.loadAvatar(url, (img) => {
+      this.avatarImgs[posNum] = img;
+    });
+  }
+
   onMsg(m) {
     if (m.t === 'start' && !this.net.isHost) {
       this.enterGame();
+    } else if (m.t === 'reqstart' && this.net.isHost) {
+      this.net.send({ t: 'start' });
     } else if (m.t === 'bye') {
       this.showToast('对方已离开房间');
     }
@@ -163,6 +193,7 @@ export default class LobbyScene {
       online: true,
       myPos: this.net.myPos,
       names: this.names,
+      avatars: this.avatarUrls,
     }));
   }
 
@@ -170,8 +201,14 @@ export default class LobbyScene {
     const ai = this.net.accessInfo;
     if (!ai) return;
     const query = `accessInfo=${encodeURIComponent(ai)}`;
+    if (typeof console !== 'undefined') {
+      console.log('share query length:', query.length, 'accessInfo length:', ai.length);
+      if (query.length > 200) {
+        console.warn('share query 可能超微信长度限制，建议改用好友邀请');
+      }
+    }
     if (wx.shareAppMessage) {
-      wx.shareAppMessage({ title: '路障对战 · 邀你来一局', query });
+      wx.shareAppMessage({ title: '挡路棋 · 邀你来一局', query });
     } else {
       this.showToast('请点右上角菜单转发给好友');
     }
@@ -193,6 +230,9 @@ export default class LobbyScene {
 
   currentButtons() {
     const base = { x: 147, w: 456, h: 100 };
+    if (this.phase === 'auth') {
+      return [{ id: 'back', ...base, y: 900, label: '返回' }];
+    }
     if (this.phase === 'creating' || this.phase === 'joining') {
       return [{ id: 'back', ...base, y: 900, label: '返回' }];
     }
@@ -208,7 +248,7 @@ export default class LobbyScene {
     }
     if (this.phase === 'wait-start') {
       return [
-        { id: 'noop', ...base, y: 730, h: 112, label: '等待房主开始…', disabled: true },
+        { id: 'reqstart', ...base, y: 730, h: 112, label: '等待房主开始…' },
         { id: 'leave', ...base, y: 872, label: '离开房间' },
       ];
     }
@@ -242,11 +282,26 @@ export default class LobbyScene {
       return;
     }
 
+    if (this.phase === 'auth') {
+      if (x >= AUTH_BTN.x && x <= AUTH_BTN.x + AUTH_BTN.w
+        && y >= AUTH_BTN.y && y <= AUTH_BTN.y + AUTH_BTN.h) {
+        this.main.requestAuth(AUTH_BTN, (ok, err) => {
+          if (ok) {
+            this.beginRoom();
+          } else {
+            this.showToast(err || '授权未完成，请再试一次');
+          }
+        });
+        return;
+      }
+    }
+
     const buttons = this.currentButtons();
     for (let i = 0; i < buttons.length; i += 1) {
       const btn = buttons[i];
       if (btn.disabled) return;
       if (x >= btn.x && x <= btn.x + btn.w && y >= btn.y && y <= btn.y + btn.h) {
+        audio.play('click');
         if (btn.id === 'back' || btn.id === 'leave') {
           if (btn.id === 'leave') this.net.leaveRoom();
           this.main.setScene(new StartScene(this.main));
@@ -257,6 +312,9 @@ export default class LobbyScene {
         } else if (btn.id === 'startGame') {
           this.net.send({ t: 'start' });
           this.enterGame();
+        } else if (btn.id === 'reqstart') {
+          this.net.send({ t: 'reqstart' });
+          this.showToast('已提醒房主开局');
         }
         return;
       }
@@ -264,6 +322,13 @@ export default class LobbyScene {
   }
 
   draw(ctx) {
+    if (this.phase === 'auth') {
+      this.drawBackground(ctx);
+      this.drawAuth(ctx);
+      this.drawButtons(ctx);
+      if (this.toast && Date.now() < this.toast.until) this.drawToast(ctx);
+      return;
+    }
     this.drawBackground(ctx);
     this.drawTitle(ctx);
     this.drawPlayers(ctx);
@@ -272,6 +337,34 @@ export default class LobbyScene {
     this.drawFooter(ctx);
     if (this.overlay) this.drawInviteOverlay(ctx);
     if (this.toast && Date.now() < this.toast.until) this.drawToast(ctx);
+  }
+
+  drawAuth(ctx) {
+    ctx.textAlign = 'center';
+    ctx.fillStyle = COLORS.gold;
+    ctx.font = 'bold 84px sans-serif';
+    ctx.fillText('联机对战', W / 2, 205);
+    ctx.fillStyle = COLORS.cream;
+    ctx.font = 'bold 36px sans-serif';
+    ctx.fillText('需要微信授权', W / 2, 420);
+    ctx.fillStyle = 'rgba(243, 229, 195, 0.75)';
+    ctx.font = '26px sans-serif';
+    ctx.fillText('用于在对局中显示你的头像和昵称', W / 2, 486);
+    ctx.fillText('点击下方按钮完成授权', W / 2, 534);
+
+    ctx.fillStyle = 'rgba(242, 193, 78, 0.92)';
+    this.roundRect(ctx, AUTH_BTN.x, AUTH_BTN.y, AUTH_BTN.w, AUTH_BTN.h, AUTH_BTN.h / 2);
+    ctx.fill();
+    ctx.fillStyle = COLORS.btnText;
+    ctx.textBaseline = 'middle';
+    ctx.font = 'bold 34px sans-serif';
+    ctx.fillText('微信授权登录', W / 2, AUTH_BTN.y + AUTH_BTN.h / 2 + 2);
+    ctx.textBaseline = 'alphabetic';
+
+    ctx.fillStyle = 'rgba(243, 229, 195, 0.5)';
+    ctx.font = '22px sans-serif';
+    ctx.fillText('授权信息仅用于房间内展示', W / 2, 810);
+    ctx.textAlign = 'left';
   }
 
   drawBackground(ctx) {
@@ -321,14 +414,22 @@ export default class LobbyScene {
         this.roundRect(ctx, 90, slot.y, 570, 120, 18);
         ctx.stroke();
       }
-      ctx.fillStyle = member ? color : 'rgba(243, 229, 195, 0.2)';
+      const avatar = this.avatarImgs[slot.pos];
+      ctx.save();
       ctx.beginPath();
       ctx.arc(152, slot.y + 60, 30, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.textAlign = 'center';
-      ctx.fillStyle = member ? COLORS.btnText : 'rgba(243, 229, 195, 0.5)';
-      ctx.font = 'bold 28px sans-serif';
-      ctx.fillText(member ? (slot.pos === 0 ? '红' : '绿') : '?', 152, slot.y + 70);
+      ctx.clip();
+      if (member && avatar) {
+        ctx.drawImage(avatar, 122, slot.y + 30, 60, 60);
+      } else {
+        ctx.fillStyle = member ? color : 'rgba(243, 229, 195, 0.2)';
+        ctx.fillRect(122, slot.y + 30, 60, 60);
+        ctx.textAlign = 'center';
+        ctx.fillStyle = member ? COLORS.btnText : 'rgba(243, 229, 195, 0.5)';
+        ctx.font = 'bold 28px sans-serif';
+        ctx.fillText(member ? (slot.pos === 0 ? '红' : '绿') : '?', 152, slot.y + 70);
+      }
+      ctx.restore();
 
       ctx.textAlign = 'left';
       ctx.fillStyle = COLORS.cream;

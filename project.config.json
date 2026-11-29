@@ -1,5 +1,5 @@
 {
-  "description": "路障对战 Barricade 微信小游戏",
+  "description": "挡路棋 微信小游戏",
   "setting": {
     "urlCheck": false,
     "es6": true,
@@ -42,7 +42,7 @@
     "include": []
   },
   "editorSetting": {},
-  "appid": "wx340e716576f23b23",
+  "appid": "wx774e47300bc0f304",
   "simulatorPluginLibVersion": {},
   "isGameTourist": false
 }

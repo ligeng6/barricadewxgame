@@ -17,6 +17,9 @@ class Net {
     this.roomInfo = null;
     this.connected = false;
     this._inited = false;
+    this._loggedIn = false;
+    this._loggingIn = false;
+    this._loginWaiters = [];
     this._listeners = {};
   }
 
@@ -72,6 +75,7 @@ class Net {
     });
     g.onLogout(() => {
       this.connected = false;
+      this._loggedIn = false;
       this.emit('logout');
     });
     g.onBeKickedOut(() => {
@@ -99,39 +103,52 @@ class Net {
 
   startStateService() {
     this.init();
-    const g = this.gsm();
-    if (!g.startStateService) return;
-    try {
-      g.startStateService({ userState: 'idle' });
-    } catch (e) {
-      // ignore
-    }
+    this.login((ok) => {
+      if (!ok) return;
+      const g = this.gsm();
+      if (!g.startStateService) return;
+      try {
+        const p = g.startStateService({
+          userState: 'idle',
+          fail: () => {},
+        });
+        if (p && typeof p.then === 'function') p.then(() => {}, () => {});
+      } catch (e) {
+        // ignore
+      }
+    });
   }
 
   login(cb) {
     this.init();
-    const g = this.gsm();
-    let done = false;
-    const ok = () => {
-      if (done) return;
-      done = true;
-      this.connected = true;
+    if (this._loggedIn) {
       cb(true);
-    };
-    const bad = () => {
-      if (done) return;
-      done = true;
-      cb(false);
+      return;
+    }
+    this._loginWaiters.push(cb);
+    if (this._loggingIn) return;
+    this._loggingIn = true;
+    let settled = false;
+    const finish = (ok) => {
+      if (settled) return;
+      settled = true;
+      this._loggingIn = false;
+      this._loggedIn = ok;
+      if (ok) this.connected = true;
+      const waiters = this._loginWaiters;
+      this._loginWaiters = [];
+      for (let i = 0; i < waiters.length; i += 1) waiters[i](ok);
     };
     try {
-      const p = g.login();
+      const p = this.gsm().login({
+        success: () => finish(true),
+        fail: () => finish(false),
+      });
       if (p && typeof p.then === 'function') {
-        p.then(ok, bad);
-      } else {
-        ok();
+        p.then(() => finish(true), () => finish(false));
       }
     } catch (e) {
-      bad();
+      finish(false);
     }
   }
 
@@ -145,7 +162,7 @@ class Net {
       g.createRoom({
         maxMemberNum: 2,
         startPercent: 0,
-        needUserInfo: false,
+        needUserInfo: true,
         gameLastTime: 3600,
         memberExtInfo: this.myToken,
         success: (res) => {
@@ -234,8 +251,26 @@ class Net {
     const g = this.gsm();
     if (!g || !this.accessInfo) return false;
     obj.p = this.myPos;
+    const list = [];
+    if (this.roomInfo && this.roomInfo.memberList) {
+      for (let i = 0; i < this.roomInfo.memberList.length; i += 1) {
+        const pos = this.roomInfo.memberList[i].posNum;
+        if (pos !== this.myPos) list.push(pos);
+      }
+    }
+    if (list.length === 0) {
+      for (let p = 0; p < 2; p += 1) {
+        if (p !== this.myPos) list.push(p);
+      }
+    }
     try {
-      g.broadcastInRoom({ msg: JSON.stringify(obj) });
+      g.broadcastInRoom({
+        msg: JSON.stringify(obj),
+        toPosNumList: list,
+        fail: (res) => {
+          if (typeof console !== 'undefined') console.error('broadcastInRoom fail', obj.t, res);
+        },
+      });
       return true;
     } catch (e) {
       return false;
@@ -253,33 +288,39 @@ class Net {
       this.connected = ok;
       if (cb) cb(ok);
     };
-    const tryReconnect = () => {
-      try {
-        const p = g.reconnect({ accessInfo: this.accessInfo });
-        if (p && typeof p.then === 'function') {
-          p.then(() => finish(true), () => finish(false));
-        } else {
-          finish(true);
-        }
-      } catch (e) {
+    this.login((loggedIn) => {
+      if (!loggedIn) {
         finish(false);
+        return;
       }
-    };
-    try {
-      g.getLastRoomInfo({
-        success: (res) => {
-          const d = (res && res.data) || {};
-          if (d.accessInfo === this.accessInfo) {
-            tryReconnect();
+      const tryReconnect = () => {
+        try {
+          const p = g.reconnect({ accessInfo: this.accessInfo });
+          if (p && typeof p.then === 'function') {
+            p.then(() => finish(true), () => finish(false));
           } else {
-            finish(false);
+            finish(true);
           }
-        },
-        fail: tryReconnect,
-      });
-    } catch (e) {
-      tryReconnect();
-    }
+        } catch (e) {
+          finish(false);
+        }
+      };
+      try {
+        g.getLastRoomInfo({
+          success: (res) => {
+            const d = (res && res.data) || {};
+            if (d.accessInfo === this.accessInfo) {
+              tryReconnect();
+            } else {
+              finish(false);
+            }
+          },
+          fail: tryReconnect,
+        });
+      } catch (e) {
+        tryReconnect();
+      }
+    });
   }
 
   reset() {
@@ -320,19 +361,25 @@ class Net {
       return;
     }
     this.init();
-    const g = this.gsm();
-    g.getLastRoomInfo({
-      success: (res) => {
-        const d = (res && res.data) || {};
-        const info = d.roomInfo;
-        if (d.accessInfo === saved && info && (info.roomState === 1 || info.roomState === 2)) {
-          cb(d.accessInfo);
-        } else {
-          this._clearPersist();
-          cb(null);
-        }
-      },
-      fail: () => cb(null),
+    this.login((ok) => {
+      if (!ok) {
+        cb(null);
+        return;
+      }
+      const g = this.gsm();
+      g.getLastRoomInfo({
+        success: (res) => {
+          const d = (res && res.data) || {};
+          const info = d.roomInfo;
+          if (d.accessInfo === saved && info && (info.roomState === 1 || info.roomState === 2)) {
+            cb(d.accessInfo);
+          } else {
+            this._clearPersist();
+            cb(null);
+          }
+        },
+        fail: () => cb(null),
+      });
     });
   }
 }
